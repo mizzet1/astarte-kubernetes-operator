@@ -135,3 +135,100 @@ Edit the Astarte CR to include the `astarteInstanceID` field under the `spec` se
 Restore the devices CA and Housekeeping keys by re-importing the secrets backed up in step 2 by following the instructions in the [Restore your backed up Astarte instance](#restore-your-backed-up-astarte-instance) section. Then, reapply the modified Astarte CR to the cluster. This will redeploy the Astarte instance with the assigned `astarteInstanceID`.
 
 Always reuse the same `AstarteInstanceID` when reinstalling or upgrading the Operator to keep using the existing keyspaces and avoid data loss.
+
+## Rotate the devices CA
+
+Starting from Astarte 1.5, the CA which issues device certificates can be replaced without disconnecting devices. To do so, both the old and the new CA must be trusted for as long as devices use certificates issued by the old one.
+
+The CAs trusted for device certificates are set with `spec.cfssl.caBundleSecret`, which references a Secret holding a PEM bundle in its `ca.crt` key. The bundle is used by both Pairing and VerneMQ. When it changes, VerneMQ loads it without restarting and keeps the open connections, while Pairing is restarted with a rolling update, unless you configured a different deployment strategy.
+
+Keep in mind that:
+
+- The bundle replaces the CA returned by CFSSL, so it must always include the CA which is currently issuing certificates. The Operator does not check this.
+- The bundle must hold only certificates, and at least one of them must be a self-signed root CA. If you change it to an invalid one, the Operator reports an error, stops reconciling the Astarte resource and keeps using the last valid bundle.
+- VerneMQ uses the bundle only when `spec.vernemq.sslListener` is `true`. If TLS is terminated before VerneMQ, configure the same CAs there.
+- Setting `caBundleSecret` for the first time, or removing it, restarts VerneMQ.
+
+The following steps assume that your Astarte is named `astarte`, that it is deployed in the `astarte` namespace, and that the current CA is in the `astarte-devices-ca` Secret, which is the default. If you set `spec.cfssl.caSecret`, use that Secret instead.
+
+**Step 1**
+
+[Backup your Astarte resources](#backup-your-astarte-resources), then get the certificate of the current CA:
+
+```bash
+kubectl get secret astarte-devices-ca -n astarte -o jsonpath='{.data.tls\.crt}' | base64 -d > old-ca.crt
+```
+
+**Step 2**
+
+Create a bundle with both the current CA and the new one, whose certificate and key are assumed to be in `new-ca.crt` and `new-ca.key`:
+
+```bash
+(cat old-ca.crt; echo; cat new-ca.crt) > ca-bundle.crt
+kubectl create secret generic astarte-trusted-cas -n astarte --from-file=ca.crt=ca-bundle.crt
+```
+
+Then, reference it in the Astarte resource:
+
+```yaml
+spec:
+  cfssl:
+    caBundleSecret:
+      name: astarte-trusted-cas
+```
+
+If you already use a bundle, add the new CA to its Secret instead.
+
+**Step 3**
+
+Wait until Pairing and **all** the VerneMQ Pods use the new bundle:
+
+```bash
+kubectl rollout status deployment/astarte-pairing -n astarte
+```
+
+If you have just set `caBundleSecret`, VerneMQ is restarted, so wait for its rollout too:
+
+```bash
+kubectl rollout status statefulset/astarte-vernemq -n astarte
+```
+
+If you changed an existing bundle, VerneMQ is not restarted. Check instead that each of its Pods has logged `Loaded 2 CA certificates`, which can take a couple of minutes:
+
+```bash
+kubectl logs astarte-vernemq-0 -n astarte | grep "CA certificates"
+```
+
+Do not go on before this step is complete: devices with a certificate issued by the new CA would be rejected.
+
+**Step 4**
+
+Create a **new** Secret with the new CA, and let CFSSL use it to issue certificates:
+
+```bash
+kubectl create secret tls astarte-devices-ca-new -n astarte --cert=new-ca.crt --key=new-ca.key
+```
+
+```yaml
+spec:
+  cfssl:
+    caSecret:
+      name: astarte-devices-ca-new
+```
+
+Do not change the content of the existing Secret instead, since CFSSL would not be restarted and would keep using the old CA.
+
+**Step 5**
+
+Wait until no device uses a certificate issued by the old CA. This takes at most the lifetime of device certificates, which is set by `spec.cfssl.certificateExpiry` and is 2190 hours (about 3 months) by default.
+
+**Step 6**
+
+Remove the old CA from the bundle:
+
+```bash
+kubectl create secret generic astarte-trusted-cas -n astarte --from-file=ca.crt=new-ca.crt \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+From now on, devices which still have a certificate issued by the old CA can't connect until they request a new one. Devices which are already connected are not disconnected.
