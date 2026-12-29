@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	apiv2alpha1 "github.com/astarte-platform/astarte-kubernetes-operator/api/api/v2alpha1"
+	"github.com/astarte-platform/astarte-kubernetes-operator/internal/misc"
 	"github.com/astarte-platform/astarte-kubernetes-operator/internal/version"
 	"go.openly.dev/pointy"
 	v1 "k8s.io/api/core/v1"
@@ -272,6 +273,10 @@ func validateAstarte(r *apiv2alpha1.Astarte) field.ErrorList {
 	}
 
 	if err := validateCFSSLDefinition(r); err != nil {
+		allErrs = append(allErrs, err)
+	}
+
+	if err := validateCABundle(r); err != nil {
 		allErrs = append(allErrs, err)
 	}
 
@@ -566,6 +571,43 @@ func validateUpdateAstarteSystemKeyspace(r *apiv2alpha1.Astarte, oldAstarte *api
 		err := errors.New("once Astarte is created, the astarteSystemKeyspace cannot be modified")
 		fldPath := field.NewPath("spec").Child("cassandra").Child("astarteSystemKeyspace")
 		return field.Invalid(fldPath, r.Spec.Cassandra.AstarteSystemKeyspace, err.Error())
+	}
+
+	return nil
+}
+
+func validateCABundle(r *apiv2alpha1.Astarte) *field.Error {
+	secretName := r.Spec.CFSSL.CABundleSecret.Name
+	// A missing Secret must not prevent the removal of the finalizers
+	if secretName == "" || r.DeletionTimestamp != nil {
+		return nil
+	}
+
+	fldPath := field.NewPath("spec").Child("cfssl").Child("caBundleSecret").Child("name")
+
+	checker, err := version.NewChecker(r.Spec.Version)
+	if err != nil {
+		return field.Invalid(field.NewPath("spec").Child("version"), r.Spec.Version, err.Error())
+	}
+	if !checker.Supports(version.DevicesCABundle) {
+		return field.Forbidden(fldPath, "the Astarte version must be at least 1.5.0-rc.3 to use a CA bundle")
+	}
+
+	if secretName == misc.GetCABundleSecretName(r) {
+		return field.Invalid(fldPath, secretName, "this name is reserved to the Secret managed by the Operator")
+	}
+
+	secret := &v1.Secret{}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: secretName, Namespace: r.Namespace}, secret); err != nil {
+		astartelog.Info(err.Error())
+		if apierrors.IsNotFound(err) {
+			return field.NotFound(fldPath, secretName)
+		}
+		return field.InternalError(fldPath, err)
+	}
+
+	if err := misc.ValidateCABundle(secret.Data[misc.CABundleKey]); err != nil {
+		return field.Invalid(fldPath, secretName, fmt.Sprintf("invalid CA bundle in key %s: %s", misc.CABundleKey, err))
 	}
 
 	return nil

@@ -281,6 +281,11 @@ func (r *ReconcileHelper) ReconcileAstarteResources(instance *apiv2alpha1.Astart
 	}
 
 	// Dependencies Dance!
+	// The CA bundle comes before CFSSL, which must not issue certificates from a CA that isn't trusted yet
+	if err := recon.EnsureCABundle(instance, r.Client, r.Scheme); err != nil {
+		return err
+	}
+
 	// CFSSL
 	if err := recon.EnsureCFSSL(instance, r.Client, r.Scheme); err != nil {
 		return err

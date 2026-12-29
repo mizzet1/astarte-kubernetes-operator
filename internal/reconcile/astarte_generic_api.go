@@ -82,6 +82,15 @@ func EnsureAstarteGenericAPIComponent(cr *apiv2alpha1.Astarte, api apiv2alpha1.A
 		}
 	}
 
+	// Pairing reads the CA bundle only at startup
+	var podAnnotations map[string]string
+	if component == apiv2alpha1.Pairing {
+		var err error
+		if podAnnotations, err = getCABundleAnnotations(cr, c); err != nil {
+			return err
+		}
+	}
+
 	deploymentSpec := appsv1.DeploymentSpec{
 		Selector: &metav1.LabelSelector{
 			MatchLabels: matchLabels,
@@ -89,7 +98,8 @@ func EnsureAstarteGenericAPIComponent(cr *apiv2alpha1.Astarte, api apiv2alpha1.A
 		Strategy: getDeploymentStrategyForClusteredResource(cr, api.AstarteGenericClusteredResource, component),
 		Template: v1.PodTemplateSpec{
 			ObjectMeta: metav1.ObjectMeta{
-				Labels: computePodLabels(api.AstarteGenericClusteredResource, labels),
+				Labels:      computePodLabels(api.AstarteGenericClusteredResource, labels),
+				Annotations: podAnnotations,
 			},
 			Spec: getAstarteGenericAPIPodSpec(deploymentName, cr, api, component),
 		},
@@ -407,6 +417,16 @@ func getAstartePairingEnvVars(cr *apiv2alpha1.Astarte) []v1.EnvVar {
 			Name:  "PAIRING_BROKER_URL",
 			Value: misc.GetVerneMQBrokerURL(cr),
 		})
+
+	if hasCABundle(cr) {
+		ret = append(ret, v1.EnvVar{
+			Name: "PAIRING_CA_CERT",
+			ValueFrom: &v1.EnvVarSource{SecretKeyRef: &v1.SecretKeySelector{
+				LocalObjectReference: v1.LocalObjectReference{Name: misc.GetCABundleSecretName(cr)},
+				Key:                  misc.CABundleKey,
+			}},
+		})
+	}
 
 	// AMQP Producer configuration is now mandatory
 	ret = appendRabbitMQConnectionEnvVars(ret, "ASTARTE_EVENTS_PRODUCER_AMQP", cr)

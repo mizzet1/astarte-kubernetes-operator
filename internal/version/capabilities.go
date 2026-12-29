@@ -29,6 +29,9 @@ const (
 	// available since Astarte 1.3 as an opt-in, and becomes mandatory from 1.4 onwards.
 	// Versions that support OptionalFDO (i.e. < 1.4.0) allow disabling FDO.
 	OptionalFDO Feature = "OptionalFDO"
+	// DevicesCABundle represents the support for a bundle of CAs trusted for device certificates,
+	// which VerneMQ reloads when it changes.
+	DevicesCABundle Feature = "DevicesCABundle"
 )
 
 // matrix stores the pre-compiled semver constraints for each feature
@@ -52,6 +55,8 @@ func init() {
 	matrix = map[Feature]*semver.Constraints{
 		// FDO is optional (can be disabled) only for versions < 1.4.0 (excluding prereleases)
 		OptionalFDO: mustParseConstraint("< 1.4.0-0"),
+		// The CA bundle is reloaded by VerneMQ starting from 1.5.0-rc.3
+		DevicesCABundle: mustParseConstraint(">= 1.5.0-rc.3"),
 	}
 }
 

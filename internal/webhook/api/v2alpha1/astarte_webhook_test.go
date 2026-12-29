@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 var _ = Describe("Astarte Webhook testing", Ordered, Serial, func() {
@@ -660,6 +661,91 @@ var _ = Describe("Astarte Webhook testing", Ordered, Serial, func() {
 			err = validateCFSSLDefinition(cr)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Field).To(Equal("spec.cfssl.url"))
+		})
+	})
+
+	Describe("TestValidateCABundle", func() {
+		const bundleSecretName = "my-ca-bundle"
+
+		createBundleSecret := func(bundle []byte) {
+			Expect(k8sClient.Create(ctx, &v1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: bundleSecretName, Namespace: CustomAstarteNamespace},
+				Data:       map[string][]byte{"ca.crt": bundle},
+			})).To(Succeed())
+			// Wait for the cache of the webhook client
+			Eventually(func() error {
+				return c.Get(ctx, types.NamespacedName{Name: bundleSecretName, Namespace: CustomAstarteNamespace}, &v1.Secret{})
+			}, Timeout, Interval).Should(Succeed())
+		}
+
+		BeforeEach(func() {
+			cr.Spec.Version = "1.5.0-rc.3"
+			cr.Spec.CFSSL.CABundleSecret.Name = bundleSecretName
+		})
+
+		AfterEach(func() {
+			secret := &v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: bundleSecretName, Namespace: CustomAstarteNamespace}}
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, secret))).To(Succeed())
+			Eventually(func() bool {
+				return apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Name: bundleSecretName, Namespace: CustomAstarteNamespace}, &v1.Secret{}))
+			}, Timeout, Interval).Should(BeTrue())
+		})
+
+		It("should NOT return an error when no bundle is set, on any version", func() {
+			cr.Spec.Version = "1.3.0"
+			cr.Spec.CFSSL.CABundleSecret.Name = ""
+			Expect(validateCABundle(cr)).ToNot(HaveOccurred())
+		})
+
+		DescribeTable("should accept a valid bundle on supported versions", func(version string) {
+			createBundleSecret(integrationutils.CreateCACertificate("CA", "CA"))
+			cr.Spec.Version = version
+			Expect(validateCABundle(cr)).ToNot(HaveOccurred())
+		},
+			Entry("first supported prerelease", "1.5.0-rc.3"),
+			Entry("later prerelease", "1.5.0-rc.10"),
+			Entry("release", "1.5.0"),
+			Entry("patch release", "1.5.1"),
+			Entry("snapshot", "snapshot"),
+		)
+
+		DescribeTable("should return an error on unsupported versions", func(version string) {
+			createBundleSecret(integrationutils.CreateCACertificate("CA", "CA"))
+			cr.Spec.Version = version
+			err := validateCABundle(cr)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Type).To(Equal(field.ErrorTypeForbidden))
+			Expect(err.Field).To(Equal("spec.cfssl.caBundleSecret.name"))
+		},
+			Entry("previous minor", "1.4.0"),
+			Entry("previous prerelease", "1.5.0-rc.2"),
+		)
+
+		It("should return an error when the Secret doesn't exist", func() {
+			err := validateCABundle(cr)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Type).To(Equal(field.ErrorTypeNotFound))
+		})
+
+		It("should NOT check the Secret while Astarte is being deleted", func() {
+			now := metav1.Now()
+			cr.DeletionTimestamp = &now
+			Expect(validateCABundle(cr)).ToNot(HaveOccurred())
+		})
+
+		It("should return an error when the bundle has no self-signed root", func() {
+			createBundleSecret(integrationutils.CreateCACertificate("Intermediate", "Root"))
+			err := validateCABundle(cr)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Type).To(Equal(field.ErrorTypeInvalid))
+			Expect(err.Detail).To(ContainSubstring("no self-signed root CA"))
+		})
+
+		It("should return an error when the Secret is the one managed by the Operator", func() {
+			cr.Spec.CFSSL.CABundleSecret.Name = cr.Name + "-cfssl-ca-bundle"
+			err := validateCABundle(cr)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Type).To(Equal(field.ErrorTypeInvalid))
 		})
 	})
 

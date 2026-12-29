@@ -262,6 +262,13 @@ func getVerneMQEnvVars(statefulSetName string, cr *apiv2alpha1.Astarte) []v1.Env
 			Name:  "CFSSL_URL",
 			Value: getCFSSLURL(cr),
 		})
+
+		if hasCABundle(cr) {
+			envVars = append(envVars, v1.EnvVar{
+				Name:  "VERNEMQ_CA_BUNDLE_FILE",
+				Value: caBundleMountPath + "/" + misc.CABundleKey,
+			})
+		}
 	}
 
 	persistentClientExpiration := cr.Spec.VerneMQ.PersistentClientExpiration
@@ -417,6 +424,17 @@ func getVerneMQVolumes(cr *apiv2alpha1.Astarte) []v1.Volume {
 				},
 			},
 		})
+
+		if hasCABundle(cr) {
+			theVolumes = append(theVolumes, v1.Volume{
+				Name: caBundleVolumeName,
+				VolumeSource: v1.VolumeSource{
+					Secret: &v1.SecretVolumeSource{
+						SecretName: misc.GetCABundleSecretName(cr),
+					},
+				},
+			})
+		}
 	}
 
 	return theVolumes
@@ -440,6 +458,15 @@ func getVerneMQVolumeMounts(dataVolumeName string, cr *apiv2alpha1.Astarte) []v1
 			MountPath: "/etc/ssl/vernemq-certs",
 			ReadOnly:  true,
 		})
+
+		if hasCABundle(cr) {
+			// VerneMQ watches the bundle. Don't use a subPath here: those mounts are never updated.
+			theVolumeMounts = append(theVolumeMounts, v1.VolumeMount{
+				Name:      caBundleVolumeName,
+				MountPath: caBundleMountPath,
+				ReadOnly:  true,
+			})
+		}
 	}
 	return theVolumeMounts
 }

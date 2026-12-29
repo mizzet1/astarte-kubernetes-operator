@@ -826,6 +826,16 @@ type AstarteCFSSLSpec struct {
 	// When set, CFSSL uses this CA instead of generating a new one.
 	// +kubebuilder:validation:Optional
 	CASecret v1.LocalObjectReference `json:"caSecret,omitempty"`
+	// A reference to a Kubernetes Secret containing, in its ca.crt key, the PEM bundle of
+	// all the CAs trusted for device certificates. The Secret must be in the same namespace
+	// as Astarte. Unlike caSecret, which holds the CA issuing new certificates, it can hold
+	// several CAs, e.g. both the old and the new one during a CA rotation. It must hold at
+	// least one self-signed root CA, and the CA used by CFSSL must be trusted by it.
+	// VerneMQ loads changes to the bundle without restarting, while Pairing is restarted.
+	// When not set, only the CA returned by CFSSL is trusted.
+	// Requires Astarte >= 1.5.0-rc.3.
+	// +kubebuilder:validation:Optional
+	CABundleSecret v1.LocalObjectReference `json:"caBundleSecret,omitempty"`
 	// The expiry duration for certificates issued by CFSSL (e.g. "8760h").
 	// +kubebuilder:validation:Optional
 	CertificateExpiry string `json:"certificateExpiry,omitempty"`
