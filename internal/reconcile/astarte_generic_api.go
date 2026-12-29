@@ -20,6 +20,7 @@ package reconcile
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"strconv"
 	"strings"
@@ -82,6 +83,16 @@ func EnsureAstarteGenericAPIComponent(cr *apiv2alpha1.Astarte, api apiv2alpha1.A
 		}
 	}
 
+	// Pairing reads the devices CA bundle only at startup, so restart it when the bundle changes
+	var podAnnotations map[string]string
+	if bundleSecretName := cr.Spec.CFSSL.CABundleSecret.Name; component == apiv2alpha1.Pairing && bundleSecretName != "" {
+		secret := &v1.Secret{}
+		if err := c.Get(context.TODO(), types.NamespacedName{Name: bundleSecretName, Namespace: cr.Namespace}, secret); err != nil {
+			return err
+		}
+		podAnnotations = map[string]string{"checksum/ca-bundle": fmt.Sprintf("%x", sha256.Sum256(secret.Data["ca.crt"]))}
+	}
+
 	deploymentSpec := appsv1.DeploymentSpec{
 		Selector: &metav1.LabelSelector{
 			MatchLabels: matchLabels,
@@ -89,7 +100,8 @@ func EnsureAstarteGenericAPIComponent(cr *apiv2alpha1.Astarte, api apiv2alpha1.A
 		Strategy: getDeploymentStrategyForClusteredResource(cr, api.AstarteGenericClusteredResource, component),
 		Template: v1.PodTemplateSpec{
 			ObjectMeta: metav1.ObjectMeta{
-				Labels: computePodLabels(api.AstarteGenericClusteredResource, labels),
+				Labels:      computePodLabels(api.AstarteGenericClusteredResource, labels),
+				Annotations: podAnnotations,
 			},
 			Spec: getAstarteGenericAPIPodSpec(deploymentName, cr, api, component),
 		},
@@ -407,6 +419,16 @@ func getAstartePairingEnvVars(cr *apiv2alpha1.Astarte) []v1.EnvVar {
 			Name:  "PAIRING_BROKER_URL",
 			Value: misc.GetVerneMQBrokerURL(cr),
 		})
+
+	if cr.Spec.CFSSL.CABundleSecret.Name != "" {
+		ret = append(ret, v1.EnvVar{
+			Name: "PAIRING_CA_CERT",
+			ValueFrom: &v1.EnvVarSource{SecretKeyRef: &v1.SecretKeySelector{
+				LocalObjectReference: cr.Spec.CFSSL.CABundleSecret,
+				Key:                  "ca.crt",
+			}},
+		})
+	}
 
 	// AMQP Producer configuration is now mandatory
 	ret = appendRabbitMQConnectionEnvVars(ret, "ASTARTE_EVENTS_PRODUCER_AMQP", cr)

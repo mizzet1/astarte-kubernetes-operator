@@ -64,6 +64,39 @@ var _ = Describe("Astarte Generic API reconcile tests", Ordered, Serial, func() 
 	})
 
 	Describe("Test EnsureAstarteGenericAPIComponent", func() {
+		It("should restart Pairing when the devices CA bundle changes", func() {
+			getPodTemplate := func() v1.PodTemplateSpec {
+				Expect(EnsureAstarteGenericAPIComponent(cr, cr.Spec.Components.Pairing, apiv2alpha1.Pairing, k8sClient, scheme.Scheme)).To(Succeed())
+				dep := &appsv1.Deployment{}
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: cr.Name + "-pairing", Namespace: cr.Namespace}, dep)).To(Succeed())
+				return dep.Spec.Template
+			}
+
+			template := getPodTemplate()
+			Expect(template.Annotations).To(BeEmpty())
+			Expect(template.Spec.Containers[0].Env).ToNot(ContainElement(HaveField("Name", "PAIRING_CA_CERT")))
+
+			secret := &v1.Secret{Data: map[string][]byte{"ca.crt": []byte("old CA")}}
+			secret.SetName("my-ca-bundle")
+			secret.SetNamespace(cr.Namespace)
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+			cr.Spec.CFSSL.CABundleSecret.Name = secret.Name
+
+			template = getPodTemplate()
+			Expect(template.Spec.Containers[0].Env).To(ContainElement(v1.EnvVar{
+				Name: "PAIRING_CA_CERT",
+				ValueFrom: &v1.EnvVarSource{SecretKeyRef: &v1.SecretKeySelector{
+					LocalObjectReference: v1.LocalObjectReference{Name: "my-ca-bundle"},
+					Key:                  "ca.crt",
+				}},
+			}))
+			Expect(getPodTemplate()).To(Equal(template))
+
+			secret.Data["ca.crt"] = []byte("old CA, new CA")
+			Expect(k8sClient.Update(ctx, secret)).To(Succeed())
+			Expect(getPodTemplate().Annotations).ToNot(Equal(template.Annotations))
+		})
+
 		DescribeTable("should create deployment, service and cookie secret for different components",
 			func(component apiv2alpha1.AstarteComponent) {
 				// Set up component spec
