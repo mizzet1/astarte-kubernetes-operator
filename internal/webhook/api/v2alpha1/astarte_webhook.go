@@ -18,8 +18,11 @@ limitations under the License.
 package v2alpha1
 
 import (
+	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/url"
@@ -272,6 +275,10 @@ func validateAstarte(r *apiv2alpha1.Astarte) field.ErrorList {
 	}
 
 	if err := validateCFSSLDefinition(r); err != nil {
+		allErrs = append(allErrs, err)
+	}
+
+	if err := validateCABundleSecret(r); err != nil {
 		allErrs = append(allErrs, err)
 	}
 
@@ -566,6 +573,58 @@ func validateUpdateAstarteSystemKeyspace(r *apiv2alpha1.Astarte, oldAstarte *api
 		err := errors.New("once Astarte is created, the astarteSystemKeyspace cannot be modified")
 		fldPath := field.NewPath("spec").Child("cassandra").Child("astarteSystemKeyspace")
 		return field.Invalid(fldPath, r.Spec.Cassandra.AstarteSystemKeyspace, err.Error())
+	}
+
+	return nil
+}
+
+func validateCABundleSecret(r *apiv2alpha1.Astarte) *field.Error {
+	secretName := r.Spec.CFSSL.CABundleSecret.Name
+	// A missing Secret must not prevent the removal of the finalizers
+	if secretName == "" || r.DeletionTimestamp != nil {
+		return nil
+	}
+
+	fldPath := field.NewPath("spec").Child("cfssl").Child("caBundleSecret").Child("name")
+
+	if err := version.CheckConstraintAgainstAstarteVersion(">= 1.5.0-rc.3", r.Spec.Version); err != nil {
+		return field.Forbidden(fldPath, "the Astarte version must be at least 1.5.0-rc.3 to use a CA bundle")
+	}
+
+	secret := &v1.Secret{}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: secretName, Namespace: r.Namespace}, secret); err != nil {
+		astartelog.Info(err.Error())
+		return field.NotFound(fldPath, secretName)
+	}
+
+	if err := validateCABundle(secret.Data["ca.crt"]); err != nil {
+		return field.Invalid(fldPath, secretName, "invalid ca.crt: "+err.Error())
+	}
+
+	return nil
+}
+
+// validateCABundle checks that Astarte can load the PEM bundle, which must hold only certificates
+// and at least one self-signed root CA.
+func validateCABundle(bundle []byte) error {
+	entries := 0
+	hasRoot := false
+
+	for block, rest := pem.Decode(bundle); block != nil; block, rest = pem.Decode(rest) {
+		entries++
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || block.Type != "CERTIFICATE" {
+			return fmt.Errorf("entry %d is not a valid certificate", entries)
+		}
+		hasRoot = hasRoot || bytes.Equal(cert.RawSubject, cert.RawIssuer)
+	}
+
+	// pem.Decode silently skips malformed entries
+	if entries != bytes.Count(bundle, []byte("-----BEGIN ")) {
+		return errors.New("it holds a malformed PEM entry")
+	}
+	if !hasRoot {
+		return errors.New("it holds no self-signed root CA")
 	}
 
 	return nil

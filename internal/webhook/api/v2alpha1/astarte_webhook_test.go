@@ -20,6 +20,9 @@ limitations under the License.
 package v2alpha1
 
 import (
+	"encoding/pem"
+	"slices"
+
 	apiv2alpha1 "github.com/astarte-platform/astarte-kubernetes-operator/api/api/v2alpha1"
 	integrationutils "github.com/astarte-platform/astarte-kubernetes-operator/test/integration"
 	. "github.com/onsi/ginkgo/v2"
@@ -660,6 +663,53 @@ var _ = Describe("Astarte Webhook testing", Ordered, Serial, func() {
 			err = validateCFSSLDefinition(cr)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Field).To(Equal("spec.cfssl.url"))
+		})
+	})
+
+	Describe("TestValidateCABundleSecret", func() {
+		It("should check the version and the Secret only when a bundle is set", func() {
+			cr.Spec.Version = "1.4.0"
+			Expect(validateCABundleSecret(cr)).ToNot(HaveOccurred())
+
+			cr.Spec.CFSSL.CABundleSecret.Name = "my-ca-bundle"
+			for _, unsupported := range []string{"1.4.0", "1.5.0-rc.2"} {
+				cr.Spec.Version = unsupported
+				Expect(validateCABundleSecret(cr)).To(HaveField("Type", field.ErrorTypeForbidden))
+			}
+
+			cr.Spec.Version = "1.5.0-rc.3"
+			Expect(validateCABundleSecret(cr)).To(HaveField("Type", field.ErrorTypeNotFound))
+
+			now := metav1.Now()
+			cr.DeletionTimestamp = &now
+			Expect(validateCABundleSecret(cr)).ToNot(HaveOccurred())
+			cr.DeletionTimestamp = nil
+
+			secret := &v1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "my-ca-bundle", Namespace: CustomAstarteNamespace},
+				Data:       map[string][]byte{"ca.crt": integrationutils.CreateCACertificate("CA", "CA")},
+			}
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+
+			for _, supported := range []string{"1.5.0-rc.3", "1.5.0-rc.10", "1.5.0", "snapshot"} {
+				cr.Spec.Version = supported
+				// The webhook client may be cached
+				Eventually(func() bool { return validateCABundleSecret(cr) == nil }, Timeout, Interval).Should(BeTrue())
+			}
+		})
+
+		It("should accept only certificates, with at least one self-signed root", func() {
+			root := integrationutils.CreateCACertificate("Root", "Root")
+			intermediate := integrationutils.CreateCACertificate("Intermediate", "Root")
+			key := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("key")})
+
+			Expect(validateCABundle(root)).To(Succeed())
+			Expect(validateCABundle(slices.Concat(intermediate, root))).To(Succeed())
+
+			Expect(validateCABundle(nil)).ToNot(Succeed())
+			Expect(validateCABundle(intermediate)).ToNot(Succeed())
+			Expect(validateCABundle(slices.Concat(root, key))).ToNot(Succeed())
+			Expect(validateCABundle(slices.Concat(root, intermediate[:len(intermediate)/2]))).ToNot(Succeed())
 		})
 	})
 
